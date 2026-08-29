@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\EdcScraper\EdcScraper.csproj" />
+    <ProjectReference Include="..\..\src\EdcScraper.Worker\EdcScraper.Worker.csproj" />
   </ItemGroup>
 
 </Project>

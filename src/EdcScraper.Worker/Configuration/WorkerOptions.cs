@@ -6,6 +6,7 @@ public sealed class WorkerOptions
     public const string EdcSection = "Edc";
     public const string FetchSection = "Fetch";
     public const string DatabaseSection = "Database";
+    public const string PricingSection = "Pricing";
 }
 
 /// <summary>Credentials and target sharing group for the EDC portal.</summary>
@@ -46,4 +47,21 @@ public sealed class DatabaseOptions
     /// mounted volume (e.g. /data/edc.db).
     /// </summary>
     public string Path { get; set; } = "/data/edc.db";
+}
+
+/// <summary>
+/// Commodity ("silová") electricity pricing used to convert monthly energy
+/// figures into CZK savings and network payments.
+/// </summary>
+public sealed class PricingOptions
+{
+    /// <summary>Fallback price in CZK per kWh used when an EAN has no explicit price.</summary>
+    public decimal DefaultCommodityPricePerKwh { get; set; }
+
+    /// <summary>Per-EAN commodity price in CZK per kWh (EAN identifier → price).</summary>
+    public Dictionary<string, decimal> Eans { get; set; } = new();
+
+    /// <summary>Returns the configured price for an EAN, falling back to the default.</summary>
+    public decimal PriceFor(string ean) =>
+        Eans.TryGetValue(ean, out var price) ? price : DefaultCommodityPricePerKwh;
 }

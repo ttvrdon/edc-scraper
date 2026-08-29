@@ -17,6 +17,7 @@ public sealed class ScraperJob : BackgroundService
     private readonly EdcOptions _edcOptions;
     private readonly FetchOptions _fetchOptions;
     private readonly DatabaseOptions _databaseOptions;
+    private readonly PricingOptions _pricingOptions;
     private readonly ILogger<ScraperJob> _logger;
     private readonly IHostApplicationLifetime _lifetime;
 
@@ -25,6 +26,7 @@ public sealed class ScraperJob : BackgroundService
         IOptions<EdcOptions> edcOptions,
         IOptions<FetchOptions> fetchOptions,
         IOptions<DatabaseOptions> databaseOptions,
+        IOptions<PricingOptions> pricingOptions,
         ILogger<ScraperJob> logger,
         IHostApplicationLifetime lifetime)
     {
@@ -32,6 +34,7 @@ public sealed class ScraperJob : BackgroundService
         _edcOptions = edcOptions.Value;
         _fetchOptions = fetchOptions.Value;
         _databaseOptions = databaseOptions.Value;
+        _pricingOptions = pricingOptions.Value;
         _logger = logger;
         _lifetime = lifetime;
     }
@@ -69,50 +72,48 @@ public sealed class ScraperJob : BackgroundService
         _logger.LogInformation("Initializing DB at path: {Path}", _databaseOptions.Path);
         await _database.InitializeAsync(cancellationToken);
 
-        var lastDay = _fetchOptions.LookbackFromDate ?? DateTime.Today.AddDays(-1);
-        var earliestAllowed = lastDay.AddDays(-(FetchOptions.MaxLookbackDays - 1));
-        DateTime firstDay;
+        await BackfillMonthlySummariesAsync(cancellationToken);
 
-        if (_fetchOptions.LookbackDays.HasValue)
-        {
-            var lookback = Math.Clamp(_fetchOptions.LookbackDays ?? 1, 1, FetchOptions.MaxLookbackDays);
+        var lastFetched = _fetchOptions.LookbackDays.HasValue
+            ? null
+            : await _database.GetLastFetchedDateAsync(_edcOptions.SharingGroupId, cancellationToken);
 
-            firstDay = lastDay.AddDays(-(lookback - 1));
-            _logger.LogInformation(
-                "Using explicit lookback of {Days} day(s).", lookback);
-        }
-        else
+        var window = FetchWindowCalculator.Compute(
+            DateTime.Today,
+            _fetchOptions.LookbackFromDate,
+            _fetchOptions.LookbackDays,
+            lastFetched,
+            FetchOptions.MaxLookbackDays);
+
+        switch (window.Reason)
         {
-            var lastFetched = await _database.GetLastFetchedDateAsync(_edcOptions.SharingGroupId, cancellationToken);
-            if (lastFetched is null)
-            {
-                firstDay = earliestAllowed;
+            case FetchWindowReason.ExplicitLookback:
+                _logger.LogInformation(
+                    "Using explicit lookback of {Days} day(s).", window.ClampedLookbackDays);
+                break;
+            case FetchWindowReason.NoPreviousFetch:
                 _logger.LogInformation(
                     "No previous fetch found; fetching up to {Days} day(s) of history.",
                     FetchOptions.MaxLookbackDays);
-            }
-            else
-            {
-                firstDay = lastFetched.Value.AddDays(1);
+                break;
+            case FetchWindowReason.Resume:
                 _logger.LogInformation(
-                    "Resuming after last fetched day {Last:yyyy-MM-dd}.", lastFetched.Value);
-            }
-
-            // Never go further back than the allowed window.
-            if (firstDay < earliestAllowed)
-                firstDay = earliestAllowed;
+                    "Resuming after last fetched day {Last:yyyy-MM-dd}.", lastFetched!.Value);
+                break;
         }
 
-        if (firstDay > lastDay)
+        if (!window.HasDays)
         {
             _logger.LogInformation("Data is already up to date; nothing to fetch.");
             return;
         }
 
-        var dayCount = (lastDay - firstDay).Days + 1;
+        var firstDay = window.FirstDay;
+        var lastDay = window.LastDay;
+
         _logger.LogInformation(
             "Starting scrape for sharing group {Group}, {Days} day(s): {From:yyyy-MM-dd}..{To:yyyy-MM-dd}",
-            _edcOptions.SharingGroupId, dayCount, firstDay, lastDay);
+            _edcOptions.SharingGroupId, window.DayCount, firstDay, lastDay);
 
         await using var client = new EdcScraperClient();
 
@@ -174,6 +175,77 @@ public sealed class ScraperJob : BackgroundService
                 LastFetchedAt = fetchedAt,
             },
             cancellationToken);
+
+        await RecomputeMonthlySummariesAsync(records, fetchedAt, cancellationToken);
+    }
+
+    /// <summary>
+    /// Recomputes the per-EAN monthly summary for every month touched by the fetched
+    /// data (so the current month is refreshed on every daily run), applying the
+    /// configured commodity price per EAN.
+    /// </summary>
+    private async Task RecomputeMonthlySummariesAsync(
+        IReadOnlyList<EnergyDataRecord> records,
+        DateTime computedAt,
+        CancellationToken cancellationToken)
+    {
+        var months = records
+            .Select(r => (r.Date.Year, r.Date.Month))
+            .Distinct()
+            .OrderBy(m => m.Year).ThenBy(m => m.Month)
+            .ToList();
+
+        await RecomputeMonthlySummariesAsync(months, computedAt, cancellationToken);
+    }
+
+    /// <summary>
+    /// Recomputes the per-EAN monthly summary for each of the given months from the
+    /// interval data already stored in the database.
+    /// </summary>
+    private async Task RecomputeMonthlySummariesAsync(
+        IReadOnlyList<(int Year, int Month)> months,
+        DateTime computedAt,
+        CancellationToken cancellationToken)
+    {
+        foreach (var (year, month) in months)
+        {
+            var aggregates = await _database.GetMonthlyAggregatesAsync(
+                _edcOptions.SharingGroupId, year, month, cancellationToken);
+
+            foreach (var aggregate in aggregates)
+            {
+                var price = _pricingOptions.PriceFor(aggregate.Ean);
+
+                await _database.UpsertMonthlySummaryAsync(
+                    MonthlySummaryCalculator.Calculate(aggregate, price, computedAt),
+                    cancellationToken);
+            }
+
+            _logger.LogInformation(
+                "Recomputed monthly summary for {Year}-{Month:D2} ({Eans} EAN(s)).",
+                year, month, aggregates.Count);
+        }
+    }
+
+    /// <summary>
+    /// One-time backfill: when interval data already exists but no monthly summaries
+    /// have been computed yet, derive them from every month present in the database.
+    /// </summary>
+    private async Task BackfillMonthlySummariesAsync(CancellationToken cancellationToken)
+    {
+        var existing = await _database.CountMonthlySummariesAsync(_edcOptions.SharingGroupId, cancellationToken);
+        if (existing > 0)
+            return;
+
+        var months = await _database.GetDistinctMonthsAsync(_edcOptions.SharingGroupId, cancellationToken);
+        if (months.Count == 0)
+            return;
+
+        _logger.LogInformation(
+            "No monthly summaries found; backfilling {Months} month(s) from existing interval data.",
+            months.Count);
+
+        await RecomputeMonthlySummariesAsync(months, DateTime.UtcNow, cancellationToken);
     }
 
     private List<EnergyIntervalRow> MapIntervals(IReadOnlyList<EnergyDataRecord> records, DateTime fetchedAt)

@@ -51,3 +51,56 @@ public sealed class FetchStateRow
     /// <summary>UTC timestamp of when the last successful fetch completed.</summary>
     public DateTime LastFetchedAt { get; init; }
 }
+
+/// <summary>
+/// Raw per-EAN monthly aggregate computed from <c>EnergyIntervals</c> (before pricing).
+/// </summary>
+public sealed class MonthlyAggregate
+{
+    public int SharingGroupId { get; init; }
+    public int Year { get; init; }
+    public int Month { get; init; }
+    public string Ean { get; init; } = string.Empty;
+    public string Kind { get; init; } = string.Empty;
+    public decimal InKwh { get; init; }
+    public decimal OutKwh { get; init; }
+    public decimal SharedKwh { get; init; }
+    public int IntervalCount { get; init; }
+}
+
+/// <summary>
+/// Per-EAN monthly summary with commodity pricing applied. Primary key is
+/// (Year, Month, Ean, SharingGroupId). Recomputed from daily interval data on every run.
+/// </summary>
+public sealed class MonthlySummaryRow
+{
+    public int SharingGroupId { get; init; }
+    public int Year { get; init; }
+    public int Month { get; init; }
+    public string Ean { get; init; } = string.Empty;
+    public string Kind { get; init; } = string.Empty;
+
+    /// <summary>Total IN energy in kWh (consumption: consumed from grid; production: sent to grid).</summary>
+    public decimal InKwh { get; init; }
+
+    /// <summary>Total OUT energy in kWh (consumption: taken from grid; production: sold to provider).</summary>
+    public decimal OutKwh { get; init; }
+
+    /// <summary>Total shared energy in kWh (consumption: covered by sharing; production: provided to group).</summary>
+    public decimal SharedKwh { get; init; }
+
+    /// <summary>Commodity price in CZK per kWh applied to this EAN.</summary>
+    public decimal PricePerKwh { get; init; }
+
+    /// <summary>Money saved thanks to sharing: <c>SharedKwh * PricePerKwh</c>.</summary>
+    public decimal SavingsCzk { get; init; }
+
+    /// <summary>Commodity cost still paid for energy taken from the grid: <c>OutKwh * PricePerKwh</c>.</summary>
+    public decimal NetworkPaymentCzk { get; init; }
+
+    /// <summary>Share of consumption covered by sharing in percent: <c>SharedKwh / (SharedKwh + OutKwh) * 100</c>.</summary>
+    public decimal SavingsPercent { get; init; }
+
+    public int IntervalCount { get; init; }
+    public DateTime ComputedAt { get; init; }
+}
