@@ -7,3 +7,6 @@
 - Never store or print passwords, API tokens, private keys, or `.env` contents in this repo; reference the credential location instead.
 - Ask for confirmation before destructive commands and wait for user confirmation between multi-step instructions.
 - Verify build/lint/test after changes when available.
+
+## Agent setup
+- Agent rules live in this `AGENTS.md` (read by Kilo, Void, Claude Code...); reusable how-to goes in `skills/<name>/SKILL.md` when needed.
